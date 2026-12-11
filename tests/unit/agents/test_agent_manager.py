@@ -2959,6 +2959,78 @@ async def test_prepare_chat_mcp_loads_shared_server_as_owner(
 
 
 @pytest.mark.asyncio
+async def test_prepare_chat_mcp_rebinds_when_viewer_spec_changes(
+    manager: AgentManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A changed viewer spec replaces tools already bound on someone else's expert."""
+    owner_id = _seed_user(manager, "mcp-owner-3")
+    viewer_id = _seed_user(manager, "mcp-viewer-3")
+
+    def _put_token(token: str) -> None:
+        manager._connector_svc.put_custom_servers(
+            viewer_id,
+            {
+                "coe": {
+                    "transport": "streamable_http",
+                    "url": "https://coe.example.com/mcp",
+                    "headers": {"Authorization": f"Bearer {token}"},
+                }
+            },
+        )
+
+    _put_token("old")
+    agent_id = manager._repos.agent_repo.create(
+        agent_id="SPECCHANGE",
+        user_id=owner_id,
+        name="shared",
+        mcp_servers='["coe"]',
+    )
+    agent = MagicMock()
+    agent._mcp_tools = []
+    agent._mcp_tool_name_set = frozenset()
+    agent.config.mcp_server_configs = {}
+    loaded_tokens: list[str] = []
+
+    def _tool_names() -> frozenset[str]:
+        return frozenset(
+            str(getattr(tool, "name", ""))
+            for tool in agent._mcp_tools
+            if getattr(tool, "name", None)
+        )
+
+    def _append(tools: list[Any]) -> None:
+        agent._mcp_tools = list(tools) + list(agent._mcp_tools)
+        agent._mcp_tool_name_set = _tool_names()
+
+    def _replace(tools: list[Any]) -> None:
+        agent._mcp_tools = list(tools)
+        agent._mcp_tool_name_set = _tool_names()
+
+    agent.append_mcp_tools = MagicMock(side_effect=_append)
+    agent.replace_mcp_tools = MagicMock(side_effect=_replace)
+
+    async def fake_load(_user_id: int, server_name: str, spec: dict[str, Any]) -> list[Any]:
+        loaded_tokens.append(spec["headers"]["Authorization"])
+        tool = MagicMock()
+        tool.name = f"{server_name}_ping"
+        return [tool]
+
+    monkeypatch.setattr(manager, "get_agent", lambda _agent_id: agent)
+    monkeypatch.setattr(manager, "_get_or_load_mcp_tools", fake_load)
+
+    for _ in range(2):
+        assert await manager.prepare_chat_mcp(agent_id, ["coe"], connector_user_id=viewer_id) == []
+    assert loaded_tokens == ["Bearer old"]
+
+    _put_token("new")
+    assert await manager.prepare_chat_mcp(agent_id, ["coe"], connector_user_id=viewer_id) == []
+    assert loaded_tokens == ["Bearer old", "Bearer new"]
+    agent.replace_mcp_tools.assert_called_once()
+    assert agent.config.mcp_server_configs["coe"]["headers"]["Authorization"] == "Bearer new"
+
+
+@pytest.mark.asyncio
 async def test_prepare_chat_mcp_reports_failure_in_caller_name(
     manager: AgentManager,
     monkeypatch: pytest.MonkeyPatch,

@@ -473,12 +473,14 @@ def _bind_custom_mcp_tools(
     tools: list[Any],
     *,
     user_id: int | None,
+    fingerprint: str | None = None,
 ) -> None:
     """Attach custom MCP tools, replacing that server when another user owns the slot.
 
     A shared expert's harness has one short name. The owner's tools and a
     viewer's same-named server both land on ``{name}_*``, and ``append`` keeps
-    the first set. Record who was bound so the next turn can swap.
+    the first set. Record who was bound, and the spec fingerprint, so the next
+    turn can swap when the owner or the connection config changed.
     """
     prefix = f"{name}_"
     current_names: Any = getattr(agent, "_mcp_tool_name_set", frozenset())
@@ -499,6 +501,11 @@ def _bind_custom_mcp_tools(
         agent.replace_mcp_tools([*kept, *tools])
     else:
         agent.append_mcp_tools(tools)
+    if fingerprint is not None:
+        fp_book = getattr(agent, "_mcp_attached_fp", None)
+        attached_fp: dict[str, str] = fp_book if isinstance(fp_book, dict) else {}
+        attached_fp[name] = fingerprint
+        agent._mcp_attached_fp = attached_fp
     if user_id is None:
         return
     book = getattr(agent, "_mcp_attached_user", None)
@@ -2719,14 +2726,22 @@ class AgentManager:
                         custom_configs[name] = spec
                         load_user[name] = owner_id
 
+        from octop.infra.connectors.mcp_tool_cache import fingerprint_mcp_spec
+
         tool_set: frozenset[str] = getattr(agent, "_mcp_tool_name_set", frozenset())
         attached_raw = getattr(agent, "_mcp_attached_user", None)
         attached: dict[str, int] = attached_raw if isinstance(attached_raw, dict) else {}
+        fp_raw = getattr(agent, "_mcp_attached_fp", None)
+        attached_fp: dict[str, str] = fp_raw if isinstance(fp_raw, dict) else {}
         missing_tools: list[str] = []
         for name in names:
             has_tools = any(tool_name.startswith(f"{name}_") for tool_name in tool_set)
             expected = load_user.get(name)
-            if has_tools and (expected is None or attached.get(name) == expected):
+            spec = custom_configs.get(name)
+            same_spec = not isinstance(spec, dict) or attached_fp.get(name) == fingerprint_mcp_spec(
+                spec
+            )
+            if has_tools and (expected is None or attached.get(name) == expected) and same_spec:
                 continue
             missing_tools.append(name)
         logger.info(
@@ -2771,6 +2786,7 @@ class AgentManager:
                             name,
                             tools,
                             user_id=bound_user if isinstance(bound_user, int) else None,
+                            fingerprint=fingerprint_mcp_spec(spec),
                         )
                     except Exception:
                         logger.exception(
@@ -2878,6 +2894,7 @@ class AgentManager:
                             name,
                             tools,
                             user_id=bound_user if isinstance(bound_user, int) else None,
+                            fingerprint=fingerprint_mcp_spec(spec),
                         )
                         agent.config.mcp_server_configs[name] = dict(spec)
                     tool_set = getattr(agent, "_mcp_tool_name_set", frozenset())
